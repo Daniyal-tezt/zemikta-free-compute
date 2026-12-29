@@ -1,0 +1,32 @@
+name: Free Compute
+
+on:
+  workflow_dispatch:
+
+jobs:
+  compute:
+    name: Compute (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Print system info
+        shell: bash
+        run: |
+          echo "=== System Info ===" | tee system-info.txt
+          echo "Runner OS: $RUNNER_OS" | tee -a system-info.txt
+          echo "Runner Arch: $RUNNER_ARCH" | tee -a system-info.txt
+          uname -a 2>/dev/null | tee -a system-info.txt || true
+          python3 -c "import os, platform; print('Platform:', platform.platform()); print('CPU cores:', os.cpu_count())" | tee -a system-info.txt
+          python3 -c "import subprocess, sys; print('Python:', sys.version)" | tee -a system-info.txt
+          if [ "$RUNNER_OS" = "Linux" ]; then free -h | tee -a system-info.txt; nproc | tee -a system-info.txt; fi
+          if [ "$RUNNER_OS" = "macOS" ]; then sysctl -n machdep.cpu.brand_string | tee -a system-info.txt; sysctl hw.memsize | tee -a system-info.txt; fi
+          if [ "$RUNNER_OS" = "Windows" ]; then powershell -Command "Get-CimInstance Win32_ComputerSystem | Select-Object TotalPhysicalMemory; Get-CimInstance Win32_Processor | Select-Object Name, NumberOfCores" | tee -a system-info.txt; fi
+          cat system-info.txt
+      - name: Upload system info artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: system-info-${{ matrix.os }}
+          path: system-info.txt
