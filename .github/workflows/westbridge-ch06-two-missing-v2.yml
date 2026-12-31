@@ -1,0 +1,174 @@
+name: Westbridge CH06 | repair only 97 missing frames
+'on':
+  workflow_dispatch:
+    inputs:
+      max_parallel:
+        description: Two repair shards only
+        type: choice
+        options:
+        - '1'
+        - '2'
+        default: '2'
+        required: true
+      only_ranges:
+        description: Optional exact missing range IDs, comma separated. Empty = first full run only.
+        type: string
+        default: ''
+        required: false
+permissions:
+  contents: read
+concurrency:
+  group: westbridge-ch06-two-missing-v2
+  cancel-in-progress: false
+jobs:
+  render:
+    name: CH06 two-range repair lane ${{ matrix.shard }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      matrix:
+        shard:
+        - 0
+        - 1
+    env:
+      CH06_SHARD: ${{ matrix.shard }}
+      CH06_ONLY: ${{ inputs.only_ranges }}
+      CH06_PLAN: '[[[13,1189,1252]],[[23,2362,2396]]]'
+      OWNED_FRAMES: '97'
+      OMP_NUM_THREADS: '1'
+      OPENBLAS_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      NUMEXPR_NUM_THREADS: '1'
+      PYTHONDONTWRITEBYTECODE: '1'
+    steps:
+    - name: Select only originally assigned intervals
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 - <<'SELECT'
+        import json,os,pathlib,re
+        plan=json.loads(os.environ['CH06_PLAN']);allrows=[q for lane in plan for q in lane];idx=lambda row:'S%02d_%04d_%04d'%tuple(row)
+        ids={idx(row):row for row in allrows};want=set(filter(None,(s.strip()for s in os.environ.get('CH06_ONLY','').split(','))));assert not want-set(ids),'Unknown or non-reserved interval in only_ranges'
+        lane=plan[int(os.environ['CH06_SHARD'])];chosen=[r for r in lane if not want or idx(r) in want];p=pathlib.Path(os.environ['RUNNER_TEMP']);(p/'wb06-chosen.json').write_text(json.dumps(chosen));oc=open(os.environ['GITHUB_OUTPUT'],'a');print('active='+str(int(bool(chosen))),file=oc);print('dragon='+str(int(any(r[0]in(15,16,22,23)for r in chosen))),file=oc);oc.close()
+        SELECT
+      id: select
+    - name: Install and verify pinned Python runtime dependencies
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get -qq update
+        sudo env DEBIAN_FRONTEND=noninteractive apt-get -qq install -y --no-install-recommends python3.12 python3.12-venv ffmpeg fonts-dejavu-core gh jq zstd xz-utils libxrender1 libxxf86vm1 libxi6 libxfixes3 libxkbcommon0 libgl1 libsm6 libx11-6 libegl1
+        python3.12 -m venv "$RUNNER_TEMP/wb6py"
+        py="$RUNNER_TEMP/wb6py/bin/python"
+        "$py" -m pip install --disable-pip-version-check --only-binary=:all: --no-deps numpy==2.3.5 scipy==1.17.0 Pillow==13.0.0
+        if [ "$NEED_DRAGON" = 1 ]; then "$py" -m pip install --disable-pip-version-check --only-binary=:all: --no-deps vtk==9.3.1; fi
+        "$py" - <<'CHECK'
+        import numpy,scipy,PIL,sys,os
+        from scipy.spatial import cKDTree
+        from scipy.spatial.transform import Rotation
+        assert sys.version_info[:2]==(3,12) and (numpy.__version__,scipy.__version__,PIL.__version__)==('2.3.5','1.17.0','13.0.0')
+        if os.environ['NEED_DRAGON']=='1':
+         from vtkmodules.vtkCommonCore import vtkVersion
+         from vtkmodules.vtkFiltersModeling import vtkCollisionDetectionFilter
+         assert vtkVersion.GetVTKVersion()=='9.3.1'
+        CHECK
+        test -s /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf
+        ffmpeg -hide_banner -encoders 2>/dev/null > "$RUNNER_TEMP/encoders.txt"; grep -qE '[[:space:]]libx264[[:space:]]' "$RUNNER_TEMP/encoders.txt"
+      if: steps.select.outputs.active == '1'
+      env:
+        NEED_DRAGON: ${{ steps.select.outputs.dragon }}
+    - name: Fetch only the pinned private Release asset and verify all files
+      shell: bash
+      run: |
+        set -euo pipefail
+        tag=wb-ch06-fixture-v1
+        asset=Tech_Unlocked_Westbridge_CH06_Fixture.tar.zst
+        expected="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/download/$tag/$asset"
+        expected_sha=db3e4ec38a5d6860f804b4979e3b5d45c6f5fa14a00bbd4511385ea9ddff4579
+        mkdir -p "$RUNNER_TEMP/fixture"
+        gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$RUNNER_TEMP/release.json"
+        id=$(jq -er --arg u "$expected" --arg f "$asset" '[.assets[]|select(.name==$f and .browser_download_url==$u and .size==60899287 and .state=="uploaded")]|if length==1 then .[0].id else error("missing or ambiguous pinned release asset") end' "$RUNNER_TEMP/release.json")
+        gh api -H 'Accept: application/octet-stream' "repos/$GITHUB_REPOSITORY/releases/assets/$id" > "$RUNNER_TEMP/$asset"
+        echo "$expected_sha  $RUNNER_TEMP/$asset"|sha256sum -c -
+        tar --zstd -xf "$RUNNER_TEMP/$asset" -C "$RUNNER_TEMP/fixture"
+        (cd "$RUNNER_TEMP/fixture"; sha256sum --quiet -c FILES.sha256)
+      if: steps.select.outputs.active == '1'
+      env:
+        GH_TOKEN: ${{ github.token }}
+    - name: Install Blender 4.3.2 exactly for the four dragon lanes
+      shell: bash
+      run: |
+        set -euo pipefail
+        release=https://download.blender.org/release/Blender4.3
+        name=blender-4.3.2-linux-x64.tar.xz
+        mkdir -p "$RUNNER_TEMP/blender432"; cd "$RUNNER_TEMP/blender432"
+        curl -fLsS --retry 3 --proto '=https' "$release/blender-4.3.2.sha256" -o blender.sig
+        sum=$(awk -v f="$name" '($2==f||$2=="*"f){print $1}' blender.sig)
+        test "$sum" = '4da1c956673c0485e63054e563ee69198cc8f80d8157dd7592dffc8a6a5592e6'
+        curl -fLsS --retry 3 --proto '=https' "$release/$name" -o "$name"
+        printf '%s  %s
+        ' "$sum" "$name" | sha256sum -c -
+        tar -xJf "$name"; exe="$PWD/blender-4.3.2-linux-x64/blender"
+        "$exe" --version > blender-version.txt; grep -x 'Blender 4.3.2' blender-version.txt; dirname "$exe" >> "$GITHUB_PATH"
+      if: steps.select.outputs.active == '1' && steps.select.outputs.dragon == '1'
+    - name: Apply exact-source SHA-pinned two-range camera and physical-contact correction
+      if: steps.select.outputs.active == '1'
+      shell: bash
+      run: |
+        set -euo pipefail
+        cat > "$RUNNER_TEMP/westbridge-ch06-two-missing-v2.py" <<'PATCH'
+        #!/usr/bin/env python3
+        # Westbridge / Tech Unlocked / only the two documented missing ranges
+        from pathlib import Path
+        import sys,hashlib,ast
+        root=Path(sys.argv[1]).resolve()/'chapter6_v2_production'/'source'
+        def h(d):return hashlib.sha256(d).hexdigest()
+        spec={'wb06_specials.py': {'before': '69e1849d41e95f01a20b109168ae309771873e2cf7d3c5524793770f5adfe225', 'after': 'f75c8512f7af3e94114f46bcb28e39a36f9d97734b534530a53ce62f301f6c15', 'replacements': [('cam(e,st,eye,[1.04,tar[1],.99+.12*q],34.5);return', "look=[1.04,tar[1],.99+.12*q];fov=34.5\n  if first and 1189<=st.frame<1249:\n   w=s(st.frame,1202,1222);eye=(1.-w)*np.asarray(eye)+w*np.array([1.04,-2.34,1.54]);look=(1.-w)*np.asarray(look)+w*np.array([.89,-.256,1.18]);fov=(1.-w)*34.5+w*39.;st.log['checks']['contact_camera_revision']='same-side lateral slide; original cast and actual hand untouched'\n  cam(e,st,eye,look,fov);return")]}, 'wb06_dragon_performance.py': {'before': '0521b7ce2594bacbc600f11fb125bfefb8930f0e093be2a8d94d622977741109', 'after': 'ec5b24126160038ec8afa61b6e4a5893e381c2abda4e245cbecdb9eed907318c', 'replacements': [(' # For physical contact: current actual cast geometry including posed face/hair, not surrogate spheres.', " # Preserve the original forehead impact. During the scripted post-touch collapse, shrinking about a fixed\n # brow vertex would drive the neighboring horn plates through the moving head. Fit the real outer shell\n # around the changing shape. The sampled C1-like profile lies above the full triangle/triangle swept\n # support for every source pose, tends back to the original forehead as the source vanishes, and does not\n # replace orientation, rig, scale, original actor or the original collision gate.\n release=None\n if S==23 and 2369<=fr<2396:\n  clearance_profile=(0.0007036, 0.0021422, 0.0043861, 0.0074878, 0.0114215, 0.0160502, 0.0210366, 0.0259536, 0.0310779, 0.0365061, 0.0421423, 0.0478731, 0.0534194, 0.0583812, 0.0620646, 0.0634482, 0.0612432, 0.0604867, 0.0662118, 0.0730731, 0.0756992, 0.0703381, 0.0585841, 0.041324, 0.0185701, 0.0063598, 0.0011952)\n  original_swept_axial_support=(-2e-05, -2e-05, 0.0005937, 0.0029257, 0.0049027, 0.0129499, 0.0208856, 0.0208948, 0.0255185, 0.0355062, 0.0376692, 0.045056, 0.0470739, 0.0525378, 0.0597449, 0.0632972, 0.0581547, 0.0483357, 0.063178, 0.0729221, 0.0755482, 0.0650338, 0.0473636, 0.041173, 0.0064191, 0.0029602, 0.0007436)\n  release=clearance_profile[fr-2369];h=h+out*release\n  st.log['checks']['post_touch_outer_shell']={'original_forehead_contact_frame':2361,'physical_axial_motion_m':release,'outer_skin_axial_clearance_m':release-original_swept_axial_support[fr-2369],'post_touch_frost_absorbed_at_actual_receiver':True}\n # For physical contact: current actual cast geometry including posed face/hair, not surrogate spheres."), ('include=(S==23 or S==16) and np.linalg.norm(h-target)<1.26 and scale>.018', 'include=(S==23 or S==16) and np.linalg.norm(h-target)<1.26 and (scale>.018 or release is not None)'), ('  selected=(rot,W,angle,minz);break', "  if release is not None and actor is not None:\n   # Independent post-motion full original mesh validation: no emergency correction, no relaxation of gate.\n   fullshell=np.concatenate([W[j][f] for j,f in triids]);confirmed=actual_hits(fullshell,actor);assert not confirmed,('post-touch actual crossing',fr,confirmed)\n   assert angle==0 and 'subframe_ccd_surface_adjustment_m' not in st.log['checks'],('unexpected uncalibrated release',fr,angle)\n   st.log['checks']['post_touch_outer_shell']['verified_full_triangle_crossings']=int(confirmed)\n  selected=(rot,W,angle,minz);break"), ('gx=lead@ax;magic.sparks', 'gx=(target if release is not None else lead)@ax;magic.sparks')]}}
+        for n,v in spec.items():
+         p=root/n;old=p.read_bytes();assert h(old)==v['before'],('unexpected fixture digest',n);text=old.decode()
+         for a,b in v['replacements']:
+          assert text.count(a)==1; text=text.replace(a,b)
+         new=text.encode();assert h(new)==v['after'];ast.parse(text);t=p.with_suffix('.repair-tmp');t.write_bytes(new);t.replace(p)
+        print('Applied two SHA-pinned real physics/framing changes; original approval and visibility gates preserved')
+        PATCH
+        echo "6c3fe44a910ef8688f9afd9b90594694e4c573118389dca333e67cd1a198e6c2  $RUNNER_TEMP/westbridge-ch06-two-missing-v2.py" | sha256sum -c -
+        "$RUNNER_TEMP/wb6py/bin/python" -B "$RUNNER_TEMP/westbridge-ch06-two-missing-v2.py" "$RUNNER_TEMP/fixture"
+    - name: Render original bounds, validate, and publish only complete closed ranges locally
+      shell: bash
+      run: |
+        set -euo pipefail
+        cd "$RUNNER_TEMP/fixture"
+        "$RUNNER_TEMP/wb6py/bin/python" - <<'RUN'
+        import json,os,sys,pathlib,subprocess,shutil,hashlib
+        root=pathlib.Path.cwd();temp=pathlib.Path(os.environ['RUNNER_TEMP']);regions=json.loads((root/'ranges.json').read_text());struct=json.loads(os.environ['CH06_PLAN']);af=[(r['shot'],f)for r in regions['eligible']for f in range(r['first'],r['end'])];bf=[(s,f)for lane in struct for s,a,b in lane for f in range(a,b)];assert len(af)==1620 and {tuple(t) for lane in struct for t in lane}=={(13,1189,1252),(23,2362,2396)} and len(set(bf))==len(bf)==int(os.environ['OWNED_FRAMES'])==97 and set(bf)<=set(af) and 21 not in {r[0]for r in bf} and {f for _,f in bf}.isdisjoint({1188,1640,2055,2227,2361})
+        exact=json.loads((root/'geometry_portability_verified.json').read_text());assert all(exact[k]['arrays']==58 and exact[k]['maximum_coordinate_or_normal_difference']==0 for k in ('fire','ice_wide','ice_close'))
+        chosen=json.loads((temp/'wb06-chosen.json').read_text());out=temp/'wb06-returned';pending=temp/'wb06-pending';out.mkdir();pending.mkdir();failures=[];done=[]
+        def digest(p):return hashlib.sha256(p.read_bytes()).hexdigest()
+        for s,a,b in chosen:
+         key='S%02d_%04d_%04d'%(s,a,b);target=pending/key;print('BEGIN',key,flush=True)
+         r=subprocess.run([sys.executable,'-Bu','render_chunk.py','--shot',str(s),'--first',str(a),'--end',str(b),'--output',str(target)])
+         if r.returncode:
+          print('RANGE FAILED; other disjoint ranges continue',key,r.returncode,flush=True);failures.append(key);continue
+         try:
+          rep=json.loads((target/'receipt.json').read_text());assert (rep['shot'],rep['first'],rep['end_exclusive'],rep['audio_tracks'])==(s,a,b,0) and rep['range_sha256']==digest(target/'range.mp4') and rep['telemetry_sha256']==digest(target/'telemetry.json') and set(x.name for x in target.iterdir())=={'receipt.json','telemetry.json','range.mp4'}
+          assert [x['f']for x in rep['decoded_frames']]==list(range(a,b)) and all(x['psnr_db']>25 and len(x['decoded_yuv420_blake2b_96'])==24 for x in rep['decoded_frames'])
+         except Exception as err:
+          print('CLOSURE FAILED',key,repr(err),flush=True);failures.append(key);continue
+         rep['repair_source_sha256']='6c3fe44a910ef8688f9afd9b90594694e4c573118389dca333e67cd1a198e6c2';(target/'receipt.json').write_text(json.dumps(rep,separators=(',',':')));target.replace(out/key);done.append(key);print('CLOSED',key,flush=True)
+        summary=pathlib.Path(os.environ['GITHUB_STEP_SUMMARY'])
+        with open(summary,'a') as t:
+         print('### Chapter 6, lane '+os.environ['CH06_SHARD'],file=t);print('Closed: '+(', '.join(done) or 'none'),file=t);print('Missing: '+(', '.join(failures) or 'none'),file=t)
+        if failures:sys.exit(1)
+        RUN
+      if: steps.select.outputs.active == '1'
+    - name: Retain exact silent H.264, raw-geometry telemetry and per-frame evidence
+      if: always() && !cancelled() && steps.select.outputs.active == '1'
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      with:
+        name: westbridge-ch06-repair97-verified-shard-${{ matrix.shard }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+        path: ${{ runner.temp }}/wb06-returned/
+        retention-days: 3
+        compression-level: 0
+        if-no-files-found: ignore
