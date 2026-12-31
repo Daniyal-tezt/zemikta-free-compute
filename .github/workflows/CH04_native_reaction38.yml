@@ -1,0 +1,133 @@
+name: Westbridge CH4 Native Reaction Camera38
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: 'One new native frame or the remaining disjoint camera correction'
+        required: true
+        type: choice
+        options: [preflight_only, full]
+        default: preflight_only
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    container: python:3.12-slim-trixie
+    timeout-minutes: 35
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: Install verified native rig and Blender dependencies
+        shell: sh
+        run: |
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends blender gcc binutils libc6-dev ffmpeg fonts-dejavu-core python3-numpy python3-pil ca-certificates curl unzip
+          test "$(blender --version | head -1)" = "Blender 4.3.2"
+          python -m pip -q install --only-binary=:all: 'numpy==2.3.5' 'Pillow==13.0.0'
+      - name: Verify original bounded source and pinned official denoiser
+        shell: sh
+        run: |
+          set -eu
+          mkdir -p /tmp/wb_reaction /tmp/wb_oidn
+          curl -fLsS --retry 3 --proto '=https' --tlsv1.2 "https://github.com/$GITHUB_REPOSITORY/releases/download/wb-ch04-native-reaction38-v1/Westbridge-CH04-Native-Reaction38-v1.zip" -o /tmp/wb_reaction/source.zip
+          echo '4dbbc662d848b0048932d0c35cdc6016e8003cbd1915f4e554c1b8b5552c09bb  /tmp/wb_reaction/source.zip' | sha256sum -c -
+          python - <<'PYI'
+          import pathlib,stat,zipfile
+          with zipfile.ZipFile('/tmp/wb_reaction/source.zip') as z:
+              assert z.testzip() is None
+              for f in z.infolist():
+                  p=pathlib.PurePosixPath(f.filename)
+                  assert p.parts[0]=='westbridge_ch04_reaction' and not p.is_absolute() and '..' not in p.parts and not stat.S_ISLNK(f.external_attr>>16)
+                  assert p.suffix.lower() not in ('.mp4','.m4a','.mp3','.wav','.env','.mov')
+              z.extractall('/tmp/wb_reaction')
+          PYI
+          curl -fLsS --retry 3 --proto '=https' --tlsv1.2 'https://github.com/RenderKit/oidn/releases/download/v2.5.1/oidn-2.5.1.x86_64.linux.tar.gz' -o /tmp/wb_oidn.tar.gz
+          echo '743c3e2aff8c220d5d70fe6cb970fb3d36f2702d2693c61d1d148e404cf37cd6  /tmp/wb_oidn.tar.gz' | sha256sum -c -
+          tar -xzf /tmp/wb_oidn.tar.gz -C /tmp/wb_oidn --strip-components=1
+      - name: Produce first actual new source frame 2310 and verify Dan and Jett visibility
+        shell: sh
+        run: |
+          set -eu
+          cd /tmp/wb_reaction/westbridge_ch04_reaction
+          export PATH="/tmp/wb_oidn/bin:$PATH" OPENBLAS_NUM_THREADS=1
+          T=$(python -c 'import os; print(min(4,len(os.sched_getaffinity(0))))')
+          python src/run_range.py 2310 2310 --threads "$T" --output "$GITHUB_WORKSPACE/out"
+      - id: matrix
+        name: Check exact targeted nonoverlap
+        shell: sh
+        run: |
+          set -eu
+          python - <<'PYI'
+          import json,os,pathlib
+          c=json.loads(pathlib.Path('/tmp/wb_reaction/westbridge_ch04_reaction/contract.json').read_text());j=json.loads((pathlib.Path(os.environ['GITHUB_WORKSPACE'])/'out/telemetry/002310.json').read_text());assert j['one']==2310 and j['geometry_witness_minimum_pixels']['Dan.face']>300 and j['geometry_witness_minimum_pixels']['Jett.face']>300
+          jobs=c['remaining_jobs'];frames=[n for a in jobs for n in range(a['first'],a['last']+1)];assert len(frames)==len(set(frames))==36 and set(frames)|{2310,2313}==set(range(2310,2348)) and 2310 not in frames and 2313 not in frames
+          with open(os.environ['GITHUB_OUTPUT'],'a')as fp:print('matrix='+json.dumps({'include':jobs},separators=(',',':')),file=fp)
+          PYI
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CH04-Cycles-Reaction-2310-2310
+          path: out/
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+  render:
+    needs: preflight
+    if: ${{ inputs.scope == 'full' }}
+    runs-on: ubuntu-24.04
+    container: python:3.12-slim-trixie
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
+    steps:
+      - name: Install verified native rig and Blender dependencies
+        shell: sh
+        run: |
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends blender gcc binutils libc6-dev ffmpeg fonts-dejavu-core python3-numpy python3-pil ca-certificates curl unzip
+          test "$(blender --version | head -1)" = "Blender 4.3.2"
+          python -m pip -q install --only-binary=:all: 'numpy==2.3.5' 'Pillow==13.0.0'
+      - name: Verify original bounded source and pinned official denoiser
+        shell: sh
+        run: |
+          set -eu
+          mkdir -p /tmp/wb_reaction /tmp/wb_oidn
+          curl -fLsS --retry 3 --proto '=https' --tlsv1.2 "https://github.com/$GITHUB_REPOSITORY/releases/download/wb-ch04-native-reaction38-v1/Westbridge-CH04-Native-Reaction38-v1.zip" -o /tmp/wb_reaction/source.zip
+          echo '4dbbc662d848b0048932d0c35cdc6016e8003cbd1915f4e554c1b8b5552c09bb  /tmp/wb_reaction/source.zip' | sha256sum -c -
+          python - <<'PYI'
+          import pathlib,stat,zipfile
+          with zipfile.ZipFile('/tmp/wb_reaction/source.zip') as z:
+              assert z.testzip() is None
+              for f in z.infolist():
+                  p=pathlib.PurePosixPath(f.filename)
+                  assert p.parts[0]=='westbridge_ch04_reaction' and not p.is_absolute() and '..' not in p.parts and not stat.S_ISLNK(f.external_attr>>16)
+                  assert p.suffix.lower() not in ('.mp4','.m4a','.mp3','.wav','.env','.mov')
+              z.extractall('/tmp/wb_reaction')
+          PYI
+          curl -fLsS --retry 3 --proto '=https' --tlsv1.2 'https://github.com/RenderKit/oidn/releases/download/v2.5.1/oidn-2.5.1.x86_64.linux.tar.gz' -o /tmp/wb_oidn.tar.gz
+          echo '743c3e2aff8c220d5d70fe6cb970fb3d36f2702d2693c61d1d148e404cf37cd6  /tmp/wb_oidn.tar.gz' | sha256sum -c -
+          tar -xzf /tmp/wb_oidn.tar.gz -C /tmp/wb_oidn --strip-components=1
+      - name: Render only the bounded original camera range
+        shell: sh
+        env:
+          FIRST: ${{ matrix.first }}
+          LAST: ${{ matrix.last }}
+        run: |
+          set -eu
+          cd /tmp/wb_reaction/westbridge_ch04_reaction
+          export PATH="/tmp/wb_oidn/bin:$PATH" OPENBLAS_NUM_THREADS=1
+          T=$(python -c 'import os; print(min(4,len(os.sched_getaffinity(0))))')
+          python src/run_range.py "$FIRST" "$LAST" --threads "$T" --output "$GITHUB_WORKSPACE/out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CH04-Cycles-Reaction-${{ matrix.first }}-${{ matrix.last }}
+          path: out/
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
