@@ -1,0 +1,144 @@
+name: Westbridge CH5 full native Cycles production
+on:
+  workflow_dispatch:
+    inputs:
+      scope:
+        description: First-frame gate only or all remaining disjoint source frames
+        type: choice
+        options: [full, preflight_only]
+        default: full
+        required: true
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    container: python:3.12-slim-trixie
+    timeout-minutes: 35
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Install pinned native rendering dependencies
+        shell: sh
+        run: |
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends blender python3-numpy python3-pil ffmpeg fonts-dejavu-core ca-certificates curl unzip
+          test "$(blender --version | head -1)" = "Blender 4.3.2"
+          python -m pip -q install --only-binary=:all: 'numpy==2.3.5' 'Pillow==13.0.0'
+      - name: Verify original finite source asset and official denoiser
+        shell: sh
+        run: |
+          set -eu
+          mkdir -p /tmp/wb_full /tmp/wb_oidn
+          curl -fLsS --retry 3 --proto '=https' --tlsv1.2 "https://github.com/$GITHUB_REPOSITORY/releases/download/wb-ch05-full-cycles-v1/Westbridge-CH05-Full-Cycles-v1.zip" -o /tmp/wb_full/release.zip
+          echo '04a94668598a93a4661e4d0e473188d2631ddbd129c0924cb9bbd7df40623c26  /tmp/wb_full/release.zip' | sha256sum -c -
+          python - <<'PYI'
+          import pathlib,stat,zipfile
+          with zipfile.ZipFile('/tmp/wb_full/release.zip') as z:
+              assert z.testzip() is None
+              for k in z.infolist():
+                  p=pathlib.PurePosixPath(k.filename)
+                  assert not p.is_absolute() and '..' not in p.parts and p.parts[0]=='westbridge_ch05_story' and not stat.S_ISLNK(k.external_attr>>16)
+                  assert p.suffix.lower() not in ('.mp3','.m4a','.wav','.mp4','.mov','.env')
+              z.extractall('/tmp/wb_full')
+          PYI
+          curl -fLsS --retry 3 --proto '=https' --tlsv1.2 'https://github.com/RenderKit/oidn/releases/download/v2.5.1/oidn-2.5.1.x86_64.linux.tar.gz' -o /tmp/wb_oidn.tar.gz
+          echo '743c3e2aff8c220d5d70fe6cb970fb3d36f2702d2693c61d1d148e404cf37cd6  /tmp/wb_oidn.tar.gz' | sha256sum -c -
+          tar -xzf /tmp/wb_oidn.tar.gz -C /tmp/wb_oidn --strip-components=1
+      - name: Verify two independent pose witnesses and render real production frame 347
+        shell: sh
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          set -eu
+          export PATH="/tmp/wb_oidn/bin:$PATH"
+          cd /tmp/wb_full/westbridge_ch05_story
+          python src/verify_pose.py
+          T=$(python -c 'import os;print(min(4,len(os.sched_getaffinity(0))))')
+          python src/run_range.py 347 347 --threads "$T" --output "$GITHUB_WORKSPACE/out"
+      - id: plan
+        name: Verify full native disjoint coverage and diegetic HUD
+        shell: sh
+        run: |
+          set -eu
+          python - <<'PYI'
+          import hashlib,json,os,pathlib
+          root=pathlib.Path('/tmp/wb_full/westbridge_ch05_story');out=pathlib.Path(os.environ['GITHUB_WORKSPACE'])/'out'
+          m=json.loads((out/'manifest.json').read_text());assert m['first_one']==m['last_one']==347 and len(m['frames'])==1
+          j=json.loads((out/'telemetry/000347.json').read_text());assert j['one']==347 and j['original_HUD'] and j['frame_asset']['renderer']=='Blender Cycles'
+          assert hashlib.sha256((out/'frames/000347.png').read_bytes()).hexdigest()==j['output_png_sha256']
+          f=json.loads((root/'data/finite_plan.json').read_text());jobs=f['jobs'];nums=[i for a in jobs for i in range(a['first'],a['last']+1)]
+          excluded=set(range(532,602))|set(range(1479,1544))
+          assert len(excluded)==135 and len(nums)==len(set(nums))==2203 and 347 not in nums and set(nums)|{347}==set(range(1,2340))-excluded
+          assert all(0<a['first']<=a['last']<=2339 and a['last']-a['first']<30 for a in jobs)
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out:print('matrix='+json.dumps({'include':jobs},separators=(',',':')),file=out)
+          PYI
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CH05-Full-Cycles-347-347
+          path: out/
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+  render:
+    needs: preflight
+    if: ${{ inputs.scope == 'full' }}
+    runs-on: ubuntu-24.04
+    container: python:3.12-slim-trixie
+    timeout-minutes: 100
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
+    steps:
+      - name: Install pinned native rendering dependencies
+        shell: sh
+        run: |
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y -qq --no-install-recommends blender python3-numpy python3-pil ffmpeg fonts-dejavu-core ca-certificates curl unzip
+          test "$(blender --version | head -1)" = "Blender 4.3.2"
+          python -m pip -q install --only-binary=:all: 'numpy==2.3.5' 'Pillow==13.0.0'
+      - name: Verify original finite source asset and official denoiser
+        shell: sh
+        run: |
+          set -eu
+          mkdir -p /tmp/wb_full /tmp/wb_oidn
+          curl -fLsS --retry 3 --proto '=https' --tlsv1.2 "https://github.com/$GITHUB_REPOSITORY/releases/download/wb-ch05-full-cycles-v1/Westbridge-CH05-Full-Cycles-v1.zip" -o /tmp/wb_full/release.zip
+          echo '04a94668598a93a4661e4d0e473188d2631ddbd129c0924cb9bbd7df40623c26  /tmp/wb_full/release.zip' | sha256sum -c -
+          python - <<'PYI'
+          import pathlib,stat,zipfile
+          with zipfile.ZipFile('/tmp/wb_full/release.zip') as z:
+              assert z.testzip() is None
+              for k in z.infolist():
+                  p=pathlib.PurePosixPath(k.filename)
+                  assert not p.is_absolute() and '..' not in p.parts and p.parts[0]=='westbridge_ch05_story' and not stat.S_ISLNK(k.external_attr>>16)
+                  assert p.suffix.lower() not in ('.mp3','.m4a','.wav','.mp4','.mov','.env')
+              z.extractall('/tmp/wb_full')
+          PYI
+          curl -fLsS --retry 3 --proto '=https' --tlsv1.2 'https://github.com/RenderKit/oidn/releases/download/v2.5.1/oidn-2.5.1.x86_64.linux.tar.gz' -o /tmp/wb_oidn.tar.gz
+          echo '743c3e2aff8c220d5d70fe6cb970fb3d36f2702d2693c61d1d148e404cf37cd6  /tmp/wb_oidn.tar.gz' | sha256sum -c -
+          tar -xzf /tmp/wb_oidn.tar.gz -C /tmp/wb_oidn --strip-components=1
+      - name: Render finite original scene interval
+        shell: sh
+        env:
+          FIRST: ${{ matrix.first }}
+          LAST: ${{ matrix.last }}
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          set -eu
+          export PATH="/tmp/wb_oidn/bin:$PATH"
+          T=$(python -c 'import os;print(min(4,len(os.sched_getaffinity(0))))')
+          python /tmp/wb_full/westbridge_ch05_story/src/run_range.py "$FIRST" "$LAST" --threads "$T" --output "$GITHUB_WORKSPACE/out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CH05-Full-Cycles-${{ matrix.first }}-${{ matrix.last }}
+          path: out/
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
