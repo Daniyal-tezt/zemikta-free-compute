@@ -1,0 +1,112 @@
+name: Renderer regression benchmark
+
+on:
+  workflow_dispatch:
+    inputs:
+      chapter:
+        description: Chapter fixture
+        required: true
+        default: CH02
+        type: string
+      start_frame:
+        description: Inclusive 1-based start (CH02 fixture supports 361-380)
+        required: true
+        default: 361
+        type: number
+      end_frame:
+        description: Inclusive 1-based end
+        required: true
+        default: 380
+        type: number
+      frames_per_job:
+        description: Frames per matrix job
+        required: true
+        default: 100
+        type: number
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Plan validated renderer CI ranges
+        id: plan
+        shell: bash
+        env:
+          CHAPTER: ${{ inputs.chapter }}
+          START: ${{ inputs.start_frame }}
+          END: ${{ inputs.end_frame }}
+          PER_JOB: ${{ inputs.frames_per_job }}
+        run: |
+          set -euo pipefail
+          test "$CHAPTER" = CH02
+          test "$START" -ge 361
+          test "$END" -le 380
+          unzip -q -o Westbridge_Renderer_CI_Benchmark_Ready.zip -d ci-bundle
+          matrix="$(python3 ci-bundle/render-ci/plan.py --chapter "$CHAPTER" --start "$START" --end "$END" --frames-per-job "$PER_JOB")"
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+          echo "$matrix"
+  render:
+    name: Frame benchmark (${{ matrix.start }}-${{ matrix.end }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Extract verified CI package
+        shell: bash
+        run: |
+          echo "d6e8a5fefc55e8e89f6885a08aeaabc03cea9fc77f712c1f4e2fb89e82518ee2  Westbridge_Renderer_CI_Benchmark_Ready.zip" | sha256sum -c -
+          unzip -q -o Westbridge_Renderer_CI_Benchmark_Ready.zip -d ci-bundle
+      - name: Cache Python dependencies
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: renderer-ci-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci-bundle/render-ci/requirements.txt') }}
+      - name: Install pinned renderer dependencies
+        shell: bash
+        run: |
+          python -m pip install -r ci-bundle/render-ci/requirements.txt
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-dejavu-core ffmpeg
+      - name: Verify and extract the exact public regression fixture
+        shell: bash
+        run: |
+          cd ci-bundle/render-ci
+          sha256sum --check fixture.sha256
+          tar -xzf renderer-ci-fixture-v1.tar.gz
+      - name: Cache exact renderer binaries
+        uses: actions/cache@v4
+        with:
+          path: |
+            ci-bundle/render-ci/fixture/chapter2_native_shots/video_v3/source/westbridge_work_pbr_fast_hdr.so
+            ci-bundle/render-ci/fixture/ch2_v2/episode/tech-unlocked-desi-3d-cartoon/engine/r3d.so
+          key: native-regression-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('ci-bundle/render-ci/fixture/**/*.c') }}
+      - name: Render assigned native frame range
+        shell: bash
+        env:
+          START: ${{ matrix.start }}
+          END: ${{ matrix.end }}
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: bash ci-bundle/render-ci/render_fixture.sh "$START" "$END"
+      - name: Upload rendered frames and timings
+        uses: actions/upload-artifact@v4
+        with:
+          name: frames-${{ matrix.start }}-${{ matrix.end }}
+          path: ci-bundle/render-ci/output/
+          retention-days: 7
+          if-no-files-found: error
