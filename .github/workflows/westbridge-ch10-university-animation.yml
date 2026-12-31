@@ -1,0 +1,124 @@
+name: Westbridge CH10 university animation challenge
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: westbridge-ch10-university-ss1-${{ github.ref }}
+  cancel-in-progress: false
+env:
+  OPENBLAS_NUM_THREADS: '1'
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  NUMEXPR_NUM_THREADS: '1'
+jobs:
+  preflight:
+    name: Verify original SS1 pixels, camera, and physical contacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container: python:3.12-slim-trixie
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Install native build and release tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y --no-install-recommends gcc binutils libc6-dev fonts-dejavu-core ffmpeg gh zstd ca-certificates
+      - name: Download only the pinned source-only GitHub release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download wb-ch10-fixture-v1 --repo "$GITHUB_REPOSITORY" --pattern "Westbridge_CH10_Native_Reserved_Ranges.tar.zst"
+          echo 'd593df3942f93262993ce546e08ea717d68194f30905f0788394b4125281e9ad  Westbridge_CH10_Native_Reserved_Ranges.tar.zst' | sha256sum --check -
+          mkdir -p native_ch10
+          tar --zstd -xf "Westbridge_CH10_Native_Reserved_Ranges.tar.zst" -C native_ch10
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: wb-ch10-ss1-trixie-${{ runner.arch }}-d593df3942f93262993c
+      - name: Install exact Python dependencies
+        shell: bash
+        run: python -m pip install -q -r native_ch10/requirements.txt
+      - name: Check exact native renderer fingerprint
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd native_ch10
+          python run_fixture.py --validate
+          python run_fixture.py --preflight
+      - name: Authorize exactly ten balanced shards
+        id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'MATRIX'
+          import json, os
+          from pathlib import Path
+          p=Path('native_ch10'); matrix=json.loads((p/'actions_matrix.json').read_text())
+          jobs=matrix['include']; atoms=json.loads((p/'range_plan.json').read_text())
+          wanted={f"{r['start']}:{r['end']}" for r in atoms}; scheduled=[r for j in jobs for r in j['ranges'].split()]
+          assert len(jobs)==10 and len(scheduled)==len(set(scheduled))==len(wanted)==39 and set(scheduled)==wanted
+          assert sum(j['frames'] for j in jobs)==1265
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f: print('matrix='+json.dumps(matrix,separators=(',',':')),file=f)
+          MATRIX
+  render:
+    name: CH10 native shard ${{ matrix.shard }} (${{ matrix.frames }} frames)
+    needs: preflight
+    runs-on: ubuntu-latest
+    container: python:3.12-slim-trixie
+    timeout-minutes: 270
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
+    steps:
+      - name: Install native build and release tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          apt-get update -qq
+          apt-get install -y --no-install-recommends gcc binutils libc6-dev fonts-dejavu-core ffmpeg gh zstd ca-certificates
+      - name: Download only the pinned source-only GitHub release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh release download wb-ch10-fixture-v1 --repo "$GITHUB_REPOSITORY" --pattern "Westbridge_CH10_Native_Reserved_Ranges.tar.zst"
+          echo 'd593df3942f93262993ce546e08ea717d68194f30905f0788394b4125281e9ad  Westbridge_CH10_Native_Reserved_Ranges.tar.zst' | sha256sum --check -
+          mkdir -p native_ch10
+          tar --zstd -xf "Westbridge_CH10_Native_Reserved_Ranges.tar.zst" -C native_ch10
+      - uses: actions/cache@v4
+        with:
+          path: ~/.cache/pip
+          key: wb-ch10-ss1-trixie-${{ runner.arch }}-d593df3942f93262993c
+      - name: Install exact Python dependencies
+        shell: bash
+        run: python -m pip install -q -r native_ch10/requirements.txt
+      - name: Encode and independently verify the exact reserved picture ranges
+        shell: bash
+        env:
+          ATOMS: ${{ matrix.ranges }}
+        run: |
+          set -euo pipefail
+          cd native_ch10
+          for atom in $ATOMS; do
+            python run_fixture.py --range "$atom" --out rendered-ranges
+            python run_fixture.py --verify "$atom" --out "$PWD/rendered-ranges"
+          done
+      - name: Return silent native video and per-range witnesses
+        uses: actions/upload-artifact@v4
+        with:
+          name: Westbridge_CH10_native_${{ github.run_id }}_shard_${{ matrix.shard }}
+          path: |
+            native_ch10/rendered-ranges/*.mp4
+            native_ch10/rendered-ranges/*.jsonl
+            native_ch10/rendered-ranges/*.receipt.json
+            !native_ch10/rendered-ranges/*.partial.*
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
