@@ -1,0 +1,111 @@
+name: Westbridge CH5 finite native Cycles shots
+on:
+  workflow_dispatch:
+    inputs:
+      shot:
+        description: Finite approved shot batch
+        type: choice
+        options: [both, dash, stone]
+        default: both
+        required: true
+permissions:
+  contents: read
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        name: Build bounded, disjoint input intervals
+        env:
+          SHOT: ${{ inputs.shot }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import json,os
+          choose=os.environ['SHOT'];assert choose in ('both','dash','stone')
+          intervals={'dash':[(532,560),(565,601)],'stone':[(1479,1522),(1524,1543)]}
+          jobs=[]
+          for s,sets in intervals.items():
+              if choose!='both' and choose!=s:continue
+              for a,b in sets:
+                  # Close to equal wall-clock jobs without any duplicated local proof.
+                  size=7
+                  while a<=b:
+                      h=min(a+size-1,b);jobs.append({'sample':s,'first':a,'last':h});a=h+1
+          assert sum(j['last']-j['first']+1 for j in jobs)=={'dash':66,'stone':64,'both':130}[choose]
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:print('matrix='+json.dumps({'include':jobs},separators=(',',':')),file=f)
+          PY
+  render:
+    needs: plan
+    runs-on: ubuntu-24.04
+    container: debian:13-slim
+    timeout-minutes: 110
+    strategy:
+      fail-fast: false
+      max-parallel: 4
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Install the matching native workstation runtime
+        shell: sh
+        run: |
+          set -eu
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update -qq
+          apt-get install -y --no-install-recommends blender git ca-certificates curl unzip python3-numpy python3-pil python3-zstandard
+          test "$(blender --version | head -1)" = "Blender 4.3.2"
+      - name: Download the single authorized finite challenge release
+        shell: sh
+        run: |
+          set -eu
+          curl -fLsS --retry 3 --proto '=https' --tlsv1.2 "https://github.com/$GITHUB_REPOSITORY/releases/download/wb-ch05-cycles-v1/Westbridge-CH05-Cycles-v1.zip" -o /tmp/westbridge-ch05-release.zip
+          echo '0d3faf4d354aee43ab9f708133dd417a0707405982b568303cdfdf3b780ca17b  /tmp/westbridge-ch05-release.zip' | sha256sum -c -
+          unzip -q /tmp/westbridge-ch05-release.zip -d "$GITHUB_WORKSPACE"
+      - name: Verify official denoiser plus selected repository assets
+        env:
+          SAMPLE: ${{ matrix.sample }}
+        shell: sh
+        run: |
+          set -eu
+          mkdir -p /tmp/wb_oidn /tmp/wb_inputs
+          curl -fLsS --retry 3 --proto '=https' --tlsv1.2 'https://github.com/RenderKit/oidn/releases/download/v2.5.1/oidn-2.5.1.x86_64.linux.tar.gz' -o /tmp/wb_oidn.tgz
+          echo '743c3e2aff8c220d5d70fe6cb970fb3d36f2702d2693c61d1d148e404cf37cd6  /tmp/wb_oidn.tgz' | sha256sum -c -
+          tar -xzf /tmp/wb_oidn.tgz -C /tmp/wb_oidn --strip-components=1
+          python3 - <<'PY'
+          import hashlib,json,os,pathlib,zipfile,stat
+          d=pathlib.Path('ch05-cycles');out=pathlib.Path('/tmp/wb_inputs')
+          sample=os.environ['SAMPLE'];assert sample in ('dash','stone')
+          c=json.loads((d/'ARCHIVES.json').read_text());wanted={'CH05-Common.zip','CH05-'+sample.title()+'.zip'}
+          for x in c['archives']:
+              if x['archive'] not in wanted:continue
+              p=pathlib.Path('/tmp')/x['archive'];total=0;digest=hashlib.sha256()
+              with p.open('wb') as g:
+                  for part in x['parts']:
+                      k=part['file'];assert pathlib.Path(k).name==k
+                      b=(d/k).read_bytes();assert len(b)==part['bytes'] and hashlib.sha256(b).hexdigest()==part['sha256'];g.write(b);digest.update(b);total+=len(b)
+              assert total==x['size_bytes'] and digest.hexdigest()==x['sha256']
+              with zipfile.ZipFile(p) as z:
+                  for k in z.infolist():
+                      f=pathlib.PurePosixPath(k.filename);assert not f.is_absolute() and '..' not in f.parts and f.parts[0]=='native_ch05_dash' and not stat.S_ISLNK(k.external_attr>>16)
+                  z.extractall(out)
+          assert hashlib.sha256((out/'native_ch05_dash/contract.json').read_bytes()).hexdigest()==c['contract_sha256']
+          PY
+      - name: Render exact consecutive source animation
+        env:
+          SAMPLE: ${{ matrix.sample }}
+          FIRST: ${{ matrix.first }}
+          LAST: ${{ matrix.last }}
+        shell: sh
+        run: |
+          set -eu
+          export PATH="/tmp/wb_oidn/bin:$PATH"
+          T=$(python3 -c 'import os;print(min(4,len(os.sched_getaffinity(0))))')
+          python3 /tmp/wb_inputs/native_ch05_dash/src/run_range.py "$SAMPLE" "$FIRST" "$LAST" --threads "$T" --output "$GITHUB_WORKSPACE/out"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CH05-Cycles-${{ matrix.sample }}-${{ matrix.first }}-${{ matrix.last }}
+          path: out/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0

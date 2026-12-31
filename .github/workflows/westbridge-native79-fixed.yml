@@ -1,0 +1,127 @@
+name: Westbridge finite native challenge CH01 CH07 CH09 (static cap 10)
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: westbridge-finite-native79
+  cancel-in-progress: false
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    container: python:3.12-slim-trixie
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Install exact reference build environment
+        shell: bash
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq gcc binutils libc6-dev fonts-dejavu-core ffmpeg unzip git gh zstd ca-certificates
+          test "$(gcc -dumpfullversion)" = 14.2.0
+          python -m pip install --no-input numpy==2.3.5 Pillow==13.0.0 scipy==1.17.0
+      - name: Verify all release asset identities, compiled code and actual scene imports
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for c in 7 9 1; do
+            case "$c" in
+              7) asset=WB_NATIVE_CH07_RELEASE_V1.zip; expected=f0b0447998f87083f78559648d747b23c22b4b1ff13840017d06b92f86603d7a ;;
+              9) asset=WB_NATIVE_CH09_RELEASE_V1.zip; expected=bcb278d664d21a277158d02c4fc50b782b4cc31d09e28f79128c8367ebdbf7eb ;;
+              1) asset=WB_NATIVE_CH01_RELEASE_V1.zip; expected=952f75aacf4bc04ea634209f60c46687248d741238e5941ead2df5d979e40433 ;;
+              *) exit 2 ;;
+            esac
+            mkdir -p "release_$c"
+            gh release download wb-ch079-fixtures-v1 --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "release_$c"
+            echo "$expected  release_$c/$asset" | sha256sum -c -
+            unzip -q "release_$c/$asset" -d "release_$c/assets"
+            (cd "release_$c/assets"; sha256sum -c WB_RELEASE_SHA256SUMS)
+            f="fixture_$c"
+            python "release_$c/assets/prepare_fixture.py" --chapter "$c" --root "$f"
+            python - "$c" "$f" <<'PY'
+          import json,sys,pathlib,subprocess,importlib.util
+          c=int(sys.argv[1]);p=pathlib.Path(sys.argv[2]).resolve();m=json.loads((p/'contract.json').read_text());a=m['atoms'][0]
+          subprocess.run([sys.executable,str(p/'render.py'),'--start',str(a['first_one']),'--end',str(a['last_one']),'--out','/tmp/native79-noop','--check-only'],check=True)
+          spec=importlib.util.spec_from_file_location('native_probe',p/'render.py');d=importlib.util.module_from_spec(spec);spec.loader.exec_module(d)
+          cap,back=d.configure(c);r=cap.build(a['first_zero'])
+          assert r['frame']==a['first_zero'] and r['shot']==a['shot'] and r['family'] in a['families'] and cap.commands
+          print('EXACT_GEOMETRY_IMPORT_PASS',c,a['first_one'],r['family'],len(cap.commands))
+          PY
+            rm -rf "$f"
+          done
+      - name: Verify exact non-overlapping plan and bound matrix
+        id: plan
+        shell: bash
+        env:
+          PARALLEL: '10'
+        run: |
+          python - <<'PY'
+          import os,json,pathlib
+          s=json.loads(pathlib.Path('release_7/assets/WB_NATIVE79_SHARDS.json').read_text());assert 1<=int(os.environ['PARALLEL'])<=20
+          for c,lo,hi in [(7,580,2555),(9,1177,2609),(1,1577,2693)]:
+              m=json.loads(pathlib.Path(f'release_{c}/assets/WB_NATIVE_CH{c:02d}_CONTRACT.json').read_text());bins=[z for z in s if z['chapter']==c];assert 1<=len(bins)<=10
+              actual=[n for b in bins for a in b['atoms'] for n in range(a['first_one'],a['last_one']+1)]
+              assert len(actual)==len(set(actual))==m['count'] and sorted(actual)==list(range(lo,hi+1))
+              assert sorted((a['first_one'],a['last_one']) for b in bins for a in b['atoms'])==sorted((a['first_one'],a['last_one']) for a in m['atoms'])
+          matrix={'include':[{'chapter':z['chapter'],'shard':z['shard'],'count':z['count']}for z in s]};assert sum(z['count'] for z in s)==4526
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('matrix='+json.dumps(matrix,separators=(',',':'))+'\n')
+          PY
+  render:
+    needs: preflight
+    runs-on: ubuntu-latest
+    container: python:3.12-slim-trixie
+    timeout-minutes: 350
+    name: CH${{ matrix.chapter }} native shard ${{ matrix.shard }} (${{ matrix.count }} frames)
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
+    steps:
+      - name: Install exact validated toolchain and dependencies
+        shell: bash
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq gcc binutils libc6-dev fonts-dejavu-core ffmpeg unzip git gh zstd ca-certificates
+          test "$(gcc -dumpfullversion)" = 14.2.0
+          python -m pip install --no-input numpy==2.3.5 Pillow==13.0.0 scipy==1.17.0
+      - name: Fetch and verify exact immutable release asset
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CH: ${{ matrix.chapter }}
+        run: |
+          c="$CH"
+          case "$c" in
+            7) asset=WB_NATIVE_CH07_RELEASE_V1.zip; expected=f0b0447998f87083f78559648d747b23c22b4b1ff13840017d06b92f86603d7a ;;
+            9) asset=WB_NATIVE_CH09_RELEASE_V1.zip; expected=bcb278d664d21a277158d02c4fc50b782b4cc31d09e28f79128c8367ebdbf7eb ;;
+            1) asset=WB_NATIVE_CH01_RELEASE_V1.zip; expected=952f75aacf4bc04ea634209f60c46687248d741238e5941ead2df5d979e40433 ;;
+            *) exit 2 ;;
+          esac
+          mkdir -p "release_$c"
+          gh release download wb-ch079-fixtures-v1 --repo "$GITHUB_REPOSITORY" --pattern "$asset" --dir "release_$c"
+          echo "$expected  release_$c/$asset" | sha256sum -c -
+          unzip -q "release_$c/$asset" -d "release_$c/assets"
+          (cd "release_$c/assets"; sha256sum -c WB_RELEASE_SHA256SUMS)
+          python "release_$c/assets/prepare_fixture.py" --chapter "$c" --root fixture
+      - name: Render and verify precisely assigned original shot-local atoms
+        shell: bash
+        env:
+          CH: ${{ matrix.chapter }}
+          SHARD: ${{ matrix.shard }}
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+          MKL_NUM_THREADS: '1'
+          NUMEXPR_NUM_THREADS: '1'
+        run: |
+          python "release_$CH/assets/render_shard.py" --chapter "$CH" --shard "$SHARD" --root fixture --output rendered
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WB-native79-CH${{ matrix.chapter }}-shard${{ matrix.shard }}
+          path: |
+            rendered/WB_NATIVE_CH*_SHARD_*.zip
+            rendered/WB_NATIVE_CH*_SHARD_*.zip.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7

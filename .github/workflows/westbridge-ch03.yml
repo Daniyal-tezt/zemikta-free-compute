@@ -1,0 +1,96 @@
+name: Westbridge CH03 native silent ranges
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  render:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      max-parallel: 10
+      matrix:
+        include:
+          - shard: ch03-v1-01
+            spans: "446:494,1792:1840,2117:2153"
+          - shard: ch03-v1-02
+            spans: "494:542,1604:1631,1840:1888"
+          - shard: ch03-v1-03
+            spans: "583:631,1381:1401,1891:1939"
+          - shard: ch03-v1-04
+            spans: "1401:1449,1679:1694,1982:2030"
+          - shard: ch03-v1-05
+            spans: "1449:1497,2069:2117,2339:2353"
+          - shard: ch03-v1-06
+            spans: "1497:1508,1508:1556,2153:2201"
+          - shard: ch03-v1-07
+            spans: "1556:1604,1888:1891,2243:2291"
+          - shard: ch03-v1-08
+            spans: "1631:1679,1790:1792,2291:2339"
+          - shard: ch03-v1-09
+            spans: "1694:1742,1939:1982,2030:2069"
+          - shard: ch03-v1-10
+            spans: "542:583,1742:1790,2201:2243"
+    env:
+      WB_CH03_AVX2: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      NUMEXPR_NUM_THREADS: "1"
+      PYTHONUNBUFFERED: "1"
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: Download and verify exact fixture
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p fixture rendered
+          gh release download wb-ch03-fixture-v1 --repo "${GITHUB_REPOSITORY}" --pattern WB_CH03_Fixture_v1.zip --dir "$RUNNER_TEMP"
+          echo "b19f0bffb09c3fac379104a5d1105e510bd4f2c859bdde89ba1872fb19e89ca0  $RUNNER_TEMP/WB_CH03_Fixture_v1.zip" | sha256sum --check -
+          unzip -q "$RUNNER_TEMP/WB_CH03_Fixture_v1.zip" -d fixture
+          python - <<'PYVERIFY'
+          import pathlib, json, hashlib
+          root=pathlib.Path('fixture')
+          m=json.loads((root/'FIXTURE_FILE_SHA256.json').read_text())
+          assert all(hashlib.sha256((root/k).read_bytes()).hexdigest()==v for k,v in m.items())
+          print('Verified exact fixture entries:',len(m))
+          PYVERIFY
+      - name: Install deterministic native-render dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          python -m pip install --disable-pip-version-check numpy==2.3.5 Pillow==13.0.0
+          grep -q avx2 /proc/cpuinfo
+      - name: Render new real native frame ranges and decode
+        env:
+          SPANS: ${{ matrix.spans }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          IFS=, read -ra spans <<< "$SPANS"
+          for span in "${spans[@]}"; do
+            python fixture/chapter3_v3_production/source/render3.py --frames "$span" --out "$PWD/rendered" 2>&1 | tee "$PWD/rendered/range-${span/:/-}.log"
+          done
+      - name: Save verified silent ranges
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.shard }}
+          path: |
+            rendered/*.mp4
+            rendered/*_qa.json
+            rendered/*.jsonl
+            rendered/*_decoded_*.png
+            rendered/*.log
+            !rendered/*.partial.mp4
+            !rendered/*.partial.jsonl
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 1

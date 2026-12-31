@@ -1,0 +1,102 @@
+name: Westbridge CH08 exact silent animation
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: wb-ch08-exact-source-v1
+  cancel-in-progress: false
+env:
+  RELEASE_TAG: wb-ch08-fixture-v1
+  FIXTURE: WB_CH08_Exact_Silent_Source_v1.zip
+  FIXTURE_SHA: '3ffe3bdefbafa07127982b2dffb1a9ec68e1681b7940302df0b975dbf4fafe78'
+  OPENBLAS_NUM_THREADS: '1'
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  NUMBA_NUM_THREADS: '1'
+  CC: gcc-14
+jobs:
+  preflight:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    outputs:
+      blas: ${{ steps.gate.outputs.blas }}
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch exact authorized source release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          gh release download "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --pattern "$FIXTURE" --dir "$RUNNER_TEMP"
+          printf '%s  %s\n' "$FIXTURE_SHA" "$FIXTURE" | sha256sum -c -
+          python -m zipfile -e "$FIXTURE" "$RUNNER_TEMP/ch08"
+      - name: Install pinned runtime and test actual native frame
+        id: gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v gcc-14 >/dev/null || ! command -v ffmpeg >/dev/null || [ ! -e /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf ]; then
+            sudo apt-get -qq update
+            sudo apt-get -qq install -y gcc-14 ffmpeg fonts-dejavu-core
+          fi
+          cd "$RUNNER_TEMP/ch08"
+          python -m pip install --disable-pip-version-check --only-binary=:all: -r requirements.txt
+          if env OPENBLAS_CORETYPE=Haswell python -B run_ch08.py --preflight; then
+            echo 'blas=Haswell' >> "$GITHUB_OUTPUT"
+          else
+            unset OPENBLAS_CORETYPE
+            python -B run_ch08.py --preflight
+            echo 'blas=AUTO' >> "$GITHUB_OUTPUT"
+          fi
+  native:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      max-parallel: 9
+      matrix:
+        lane: [0, 1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch the verified source release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          gh release download "$RELEASE_TAG" -R "$GITHUB_REPOSITORY" --pattern "$FIXTURE" --dir "$RUNNER_TEMP"
+          printf '%s  %s\n' "$FIXTURE_SHA" "$FIXTURE" | sha256sum -c -
+          python -m zipfile -e "$FIXTURE" "$RUNNER_TEMP/ch08"
+      - name: Render the allocated native intervals
+        shell: bash
+        env:
+          LANE: ${{ matrix.lane }}
+          VERIFIED_BLAS: ${{ needs.preflight.outputs.blas }}
+        run: |
+          set -euo pipefail
+          if ! command -v gcc-14 >/dev/null || ! command -v ffmpeg >/dev/null || [ ! -e /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf ]; then
+            sudo apt-get -qq update
+            sudo apt-get -qq install -y gcc-14 ffmpeg fonts-dejavu-core
+          fi
+          cd "$RUNNER_TEMP/ch08"
+          python -m pip install --disable-pip-version-check --only-binary=:all: -r requirements.txt
+          if [ "$VERIFIED_BLAS" != AUTO ]; then export OPENBLAS_CORETYPE="$VERIFIED_BLAS"; else unset OPENBLAS_CORETYPE; fi
+          python -uB run_ch08.py --lane "$LANE" --out "$RUNNER_TEMP/ch08-verified"
+      - name: Save only fully verified silent intervals
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wb-ch08-v1-lane-${{ matrix.lane }}-run-${{ github.run_id }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ch08-verified/WB_CH08_S*_F*_E*.zip
+          if-no-files-found: warn
+          retention-days: 7
+          compression-level: 0
