@@ -1,0 +1,98 @@
+name: Westbridge challenge CH04 remaining 363
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    container: python:3.12-slim-trixie
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Install reference build dependencies
+        shell: bash
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq gcc binutils libc6-dev fonts-dejavu-core ffmpeg unzip git zstd ca-certificates
+      - uses: actions/checkout@v4
+      - name: Verify archive
+        shell: bash
+        run: |
+          echo '6d24a0912e3c2ddd1f4ed94b1a340106f388462efd45aaff28edc77f400eeedc  Tech-Unlocked_Westbridge_CH04_Remaining363.zip' | sha256sum -c -
+          unzip -q Tech-Unlocked_Westbridge_CH04_Remaining363.zip
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            native_ch04/source/westbridge_work_pbr_fast_hdr_witness_avx2.so
+          key: ch04remaining-trixie-${{ runner.arch }}-${{ hashFiles('Tech-Unlocked_Westbridge_CH04_Remaining363.zip') }}
+      - name: Check exact renderer build and dependencies
+        shell: bash
+        run: |
+          python -m pip install -r native_ch04/requirements.txt
+          gcc --version | head -1
+          python native_ch04/render.py --start 1420 --end 1420 --out /tmp/ch04check --check-only
+      - name: Plan nonoverlapping challenge frame ranges
+        id: plan
+        shell: bash
+        run: |
+          python - <<'PY2'
+          import os,json
+          c=json.load(open('native_ch04/contract.json'))
+          rows=[{'start':int(r['first_one']),'end':int(r['last_one'])} for r in c['atoms']]
+          actual=[n for r in rows for n in range(r['start'],r['end']+1)]
+          expected=list(range(1420,1453))+list(range(1537,1552))+list(range(1594,1909))
+          assert actual==expected and len(set(actual))==363 and len(rows)==11
+          with open(os.environ['GITHUB_OUTPUT'],'a') as f:f.write('matrix='+json.dumps({'include':rows},separators=(',',':'))+'\n')
+          print(rows)
+          PY2
+  render:
+    name: CH04 frames ${{ matrix.start }}-${{ matrix.end }}
+    needs: preflight
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    container: python:3.12-slim-trixie
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJSON(needs.preflight.outputs.matrix) }}
+    steps:
+      - name: Install reference build dependencies
+        shell: bash
+        run: |
+          apt-get update -qq
+          apt-get install -y -qq gcc binutils libc6-dev fonts-dejavu-core ffmpeg unzip git zstd ca-certificates
+      - uses: actions/checkout@v4
+      - name: Verify and extract native scene fixture
+        shell: bash
+        run: |
+          echo '6d24a0912e3c2ddd1f4ed94b1a340106f388462efd45aaff28edc77f400eeedc  Tech-Unlocked_Westbridge_CH04_Remaining363.zip' | sha256sum -c -
+          unzip -q Tech-Unlocked_Westbridge_CH04_Remaining363.zip
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            native_ch04/source/westbridge_work_pbr_fast_hdr_witness_avx2.so
+          key: ch04remaining-trixie-${{ runner.arch }}-${{ hashFiles('Tech-Unlocked_Westbridge_CH04_Remaining363.zip') }}
+      - name: Install exact Python rendering dependencies
+        shell: bash
+        run: python -m pip install -r native_ch04/requirements.txt
+      - name: Render actual assigned frames
+        shell: bash
+        env:
+          FIRST: ${{ matrix.start }}
+          LAST: ${{ matrix.end }}
+          OPENBLAS_NUM_THREADS: '1'
+          OMP_NUM_THREADS: '1'
+        run: |
+          time python native_ch04/render.py --start "$FIRST" --end "$LAST" --out rendered
+      - name: Upload completed validated native frames
+        uses: actions/upload-artifact@v4
+        with:
+          name: CH04-remaining-${{ matrix.start }}-${{ matrix.end }}
+          path: rendered/
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
